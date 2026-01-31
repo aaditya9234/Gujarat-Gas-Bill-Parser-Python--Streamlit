@@ -1,0 +1,295 @@
+import streamlit as st
+import pandas as pd
+import PyPDF2
+import re
+import zipfile
+import os
+import tempfile
+from datetime import datetime
+from io import BytesIO
+
+
+# ----------------------------
+# App Configuration
+# ----------------------------
+st.set_page_config(
+    page_title="Gas Bill Parser",
+    layout="wide"
+)
+
+st.title("🔥 Gas Bill Parser (Streamlit)")
+
+
+# ----------------------------
+# Session State
+# ----------------------------
+if "data" not in st.session_state:
+    st.session_state.data = []
+
+if "uploaded_files" not in st.session_state:
+    st.session_state.uploaded_files = []
+
+
+# ----------------------------
+# Constants
+# ----------------------------
+COLUMNS = [
+    "File Name", "Consumer ID", "Name", "Billing_Month", "Billed_Units",
+    "Reading_Date", "Month_Start", "Month_End",
+    "Consumed Units (SCM)", "MMBTU", "Amount (₹)"
+]
+
+
+# ----------------------------
+# Date Converter
+# ----------------------------
+def convert_date(date_str, fmt):
+    if not date_str:
+        return ""
+
+    try:
+        dt = datetime.strptime(date_str, "%d.%m.%Y")
+
+        if fmt == "MM/DD/YYYY":
+            return dt.strftime("%m/%d/%Y")
+        else:
+            return dt.strftime("%d/%m/%Y")
+
+    except:
+        return date_str
+
+
+# ----------------------------
+# PDF Parser
+# ----------------------------
+def parse_pdf(file, date_format):
+
+    rows = []
+
+    try:
+        reader = PyPDF2.PdfReader(file)
+        page = reader.pages[0]
+        text = page.extract_text()
+
+        # Regex
+        consumer_id = re.search(r'Customer ID:\s*(\d+)', text)
+        name = re.search(r'COMMERCIAL\n([^\n]+)', text)
+        billing = re.search(r'Billing Period\s*([\d\.]+)\s*to\s*([\d\.]+)', text)
+        reading = re.search(r'Reading Date\s*([\d\.]+)', text)
+        consumed = re.search(r'Total Consumed Unit with C/F:\s*([\d\.]+)', text)
+        mmbtu = re.search(r'Total Gas Consumption in MMBTU\*\s*([\d\.]+)', text)
+        amount = re.search(r'Current Charges\s*([\d,]+\.?\d*)', text)
+
+        # Values
+        cid = consumer_id.group(1) if consumer_id else ""
+        name = name.group(1).strip() if name else ""
+
+        start = ""
+        end = ""
+        billing_month = ""
+
+        if billing:
+            start = billing.group(1)
+            end = billing.group(2)
+
+            try:
+                dt = datetime.strptime(end, "%d.%m.%Y")
+                billing_month = dt.strftime("%b-%y")
+            except:
+                pass
+
+        reading = reading.group(1) if reading else ""
+
+        consumed = float(consumed.group(1)) if consumed else 0
+        mmbtu = float(mmbtu.group(1)) if mmbtu else 0
+        amount = float(amount.group(1).replace(",", "")) if amount else 0
+
+        row = {
+            "File Name": file.name,
+            "Consumer ID": cid,
+            "Name": name,
+            "Billing_Month": billing_month,
+            "Billed_Units": "",
+            "Reading_Date": convert_date(reading, date_format),
+            "Month_Start": convert_date(start, date_format),
+            "Month_End": convert_date(end, date_format),
+            "Consumed Units (SCM)": consumed,
+            "MMBTU": mmbtu,
+            "Amount (₹)": amount
+        }
+
+        rows.append(row)
+
+    except Exception as e:
+        st.error(f"Error in {file.name}: {e}")
+
+    return rows
+
+
+# ----------------------------
+# ZIP Extractor (Folder Upload)
+# ----------------------------
+def extract_zip(uploaded_zip):
+
+    temp_dir = tempfile.mkdtemp()
+
+    with zipfile.ZipFile(uploaded_zip) as z:
+        z.extractall(temp_dir)
+
+    pdf_files = []
+
+    for root, _, files in os.walk(temp_dir):
+        for f in files:
+            if f.lower().endswith(".pdf"):
+                pdf_files.append(os.path.join(root, f))
+
+    return pdf_files
+
+
+# ----------------------------
+# Sidebar Controls
+# ----------------------------
+st.sidebar.header("⚙️ Settings")
+
+date_format = st.sidebar.selectbox(
+    "Date Format",
+    ["DD/MM/YYYY", "MM/DD/YYYY"]
+)
+
+st.sidebar.markdown("---")
+
+
+# ----------------------------
+# Upload Section
+# ----------------------------
+st.subheader("📂 Upload Files (Drag & Drop)")
+
+uploaded = st.file_uploader(
+    "Upload PDFs or ZIP Folder",
+    type=["pdf", "zip"],
+    accept_multiple_files=True
+)
+
+
+# ----------------------------
+# Process Button
+# ----------------------------
+if st.button("🚀 Process Files", use_container_width=True):
+
+    if not uploaded:
+        st.warning("Please upload files first.")
+        st.stop()
+
+    st.session_state.data = []
+
+    progress = st.progress(0)
+
+    total = len(uploaded)
+    count = 0
+
+    for file in uploaded:
+
+        # ZIP Handling
+        if file.name.endswith(".zip"):
+
+            paths = extract_zip(file)
+
+            for path in paths:
+                with open(path, "rb") as f:
+                    rows = parse_pdf(
+                        BytesIO(f.read()),
+                        date_format
+                    )
+                    st.session_state.data.extend(rows)
+
+        # PDF Handling
+        else:
+            rows = parse_pdf(file, date_format)
+            st.session_state.data.extend(rows)
+
+        count += 1
+        progress.progress(count / total)
+
+    st.success(f"Processed {len(st.session_state.data)} records")
+
+
+# ----------------------------
+# Display Data
+# ----------------------------
+if st.session_state.data:
+
+    df = pd.DataFrame(st.session_state.data)
+
+    st.markdown("---")
+    st.subheader("📊 Parsed Data")
+
+    # Filter
+    consumer_ids = ["All"] + sorted(df["Consumer ID"].unique().tolist())
+
+    selected = st.selectbox(
+        "Filter by Consumer ID",
+        consumer_ids
+    )
+
+    if selected != "All":
+        df = df[df["Consumer ID"] == selected]
+
+    # Column Selector
+    st.markdown("### 📑 Select Export Columns")
+
+    selected_cols = st.multiselect(
+        "Columns",
+        COLUMNS,
+        default=COLUMNS
+    )
+
+    if selected_cols:
+        df = df[selected_cols]
+
+    st.dataframe(df, use_container_width=True)
+
+
+    # ----------------------------
+    # Export Section
+    # ----------------------------
+    st.markdown("---")
+    st.subheader("⬇️ Export")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+
+        excel = BytesIO()
+        df.to_excel(excel, index=False)
+        excel.seek(0)
+
+        st.download_button(
+            "📥 Download Excel",
+            excel,
+            "gas_bill_data.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+
+    with col2:
+
+        csv = df.to_csv(index=False).encode("utf-8")
+
+        st.download_button(
+            "📥 Download CSV",
+            csv,
+            "gas_bill_data.csv",
+            "text/csv"
+        )
+
+
+# ----------------------------
+# Clear Session
+# ----------------------------
+st.markdown("---")
+
+if st.button("🧹 Clear Session"):
+
+    st.session_state.data = []
+    st.session_state.uploaded_files = []
+
+    st.experimental_rerun()
